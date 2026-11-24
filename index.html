@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#050914" />
+<title>Text-Art Christmas Tree</title>
+<meta name="description" content="An interactive 3D Christmas tree made of text characters. Tap it to reveal a QR code." />
+<style>
+  /* ---------- Base layout ---------- */
+  :root {
+    --bg-top: #0b1230;
+    --bg-bottom: #02030a;
+    --ui-fg: #e9f2ff;
+    --ui-bg: rgba(255, 255, 255, 0.08);
+    --ui-border: rgba(255, 255, 255, 0.18);
+    --accent: #ffd54a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 50% 20%, var(--bg-top) 0%, var(--bg-bottom) 70%);
+    background-color: var(--bg-bottom);
+    color: var(--ui-fg);
+    font-family: "Courier New", ui-monospace, Menlo, Consolas, monospace;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #scene {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;          /* we handle drag/swipe ourselves */
+    cursor: grab;
+  }
+  #scene.dragging { cursor: grabbing; }
+
+  /* ---------- Overlay UI ---------- */
+  #hint {
+    position: fixed;
+    top: max(14px, env(safe-area-inset-top));
+    left: 0; right: 0;
+    text-align: center;
+    font-size: 14px;
+    letter-spacing: 0.08em;
+    opacity: 0.85;
+    pointer-events: none;
+    text-shadow: 0 0 8px rgba(0, 0, 0, 0.8);
+    padding: 0 16px;
+    transition: opacity 0.4s;
+  }
+  #hint .blink { animation: blink 1.2s steps(2, start) infinite; }
+  @keyframes blink { to { visibility: hidden; } }
+
+  #controls {
+    position: fixed;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    left: 0; right: 0;
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    padding: 0 16px;
+    pointer-events: none;
+  }
+  #controls button {
+    pointer-events: auto;
+    font: inherit;
+    font-size: 13px;
+    color: var(--ui-fg);
+    background: var(--ui-bg);
+    border: 1px solid var(--ui-border);
+    border-radius: 999px;
+    padding: 9px 16px;
+    min-height: 40px;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: background 0.2s, transform 0.1s;
+  }
+  #controls button:hover { background: rgba(255, 255, 255, 0.16); }
+  #controls button:active { transform: scale(0.96); }
+  #controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #musicBtn[hidden] { display: none; }
+
+  #qrLink {
+    position: fixed;
+    left: 0; right: 0;
+    text-align: center;
+    font-size: 12px;
+    padding: 0 16px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.4s;
+    word-break: break-all;
+  }
+  #qrLink.show { opacity: 0.85; pointer-events: auto; }
+  #qrLink a { color: var(--ui-fg); }
+
+  #fallback {
+    position: fixed; inset: 0;
+    display: none;
+    align-items: center; justify-content: center;
+    text-align: center; padding: 24px;
+  }
+</style>
+</head>
+<body>
+  <canvas id="scene" aria-label="Interactive 3D Christmas tree made of text characters"></canvas>
+
+  <div id="hint"><span id="hintText">Tap the tree to see QR code</span> <span class="blink">_</span></div>
+  <div id="qrLink"><a id="qrAnchor" href="#" target="_blank" rel="noopener"></a></div>
+
+  <div id="controls">
+    <button id="themeBtn" type="button" aria-label="Change color theme">Theme: Classic</button>
+    <button id="musicBtn" type="button" aria-label="Play background music" hidden>♪ Music: off</button>
+  </div>
+
+  <div id="fallback">WebGL is not available on this device.</div>
+
+  <!-- Optional background music: drop a royalty-free "music.mp3" next to this file.
+       If it's missing, the music button simply stays hidden. -->
+  <audio id="bgm" src="music.mp3" loop preload="metadata"></audio>
+
+  <!-- Three.js (classic build) and a tiny QR code generator, both from CDNs. -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+
+<script>
+/* ============================================================================
+ *  CONFIGURATION
+ * ========================================================================== */
+
+/** The URL encoded into the QR code. Change this to your own link. */
+const QR_URL = "https://pavarun274.github.io/xmas-tree-qr/";
+
+/** Base number of particles (tree + star + ornaments + snow). 6k–10k is the sweet spot. */
+const PARTICLE_COUNT = (Math.min(window.innerWidth, window.innerHeight) < 600) ? 6500 : 8500;
+
+/** Tree geometry (world units). */
+const TREE_HEIGHT = 9.0;
+const TREE_RADIUS = 3.5;
+const TREE_TOP_Y = 4.4;                        // y of the tree tip
+const TREE_BASE_Y = TREE_TOP_Y - TREE_HEIGHT;  // y of the lowest branches
+const STAR_Y = TREE_TOP_Y + 0.55;
+
+const MORPH_DURATION = 1.1;   // seconds for tree <-> QR transition
+const AUTO_ROTATE_SPEED = 0.28; // rad/s
+const BG_STAR_COUNT = 700;
+
+/** Color themes. Each one defines tree colours and QR colours.
+ *  QR colours must stay dark-on-light with strong contrast so phones can scan it. */
+const THEMES = [
+  {
+    name: "Classic",
+    body: ["#1f9a42", "#2fc357", "#127a32", "#5ad673", "#0e6b2b"],
+    garland: "#ffd54a",
+    star: ["#ffe066", "#ffd23f", "#fff3b0"],
+    ornaments: ["#ff3b3b", "#3b82ff", "#ffcc33", "#b45cff", "#ff6fb5"],
+    snow: "#e8f4ff",
+    qrDark: "#0a2a14",      // dark modules
+    qrFinder: "#a3101c",    // the three finder squares (accent)
+    qrLight: "#f4f9ef",     // panel behind the QR
+    frame: "#3fd46a",       // decorative glyph border around the QR
+    bgTop: "#0b1230",
+  },
+  {
+    name: "Rose",
+    body: ["#ff7eb6", "#ff4f9a", "#ffb3d1", "#e0457b", "#ff9ec7"],
+    garland: "#fff0f6",
+    star: ["#ffe08a", "#fff3c4", "#ffd1e6"],
+    ornaments: ["#ffffff", "#ffcc33", "#b45cff", "#ff2d55", "#7cc8ff"],
+    snow: "#ffe9f3",
+    qrDark: "#3a0a24",
+    qrFinder: "#a3124f",
+    qrLight: "#fff4f8",
+    frame: "#ff7eb6",
+    bgTop: "#2a0b22",
+  },
+  {
+    name: "Frost",
+    body: ["#cfe8ff", "#9fd0ff", "#ffffff", "#6fb6ff", "#b9dcff"],
+    garland: "#d6f1ff",
+    star: ["#ffffff", "#e0f4ff", "#bfe6ff"],
+    ornaments: ["#3b82ff", "#e6eef7", "#b45cff", "#ff8fc7", "#ffd54a"],
+    snow: "#ffffff",
+    qrDark: "#0a1a33",
+    qrFinder: "#1d4ed8",
+    qrLight: "#f2f7ff",
+    frame: "#9fd0ff",
+    bgTop: "#0a1d33",
+  },
+];
+
+/* ============================================================================
+ *  SMALL HELPERS
+ * ========================================================================== */
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[(Math.random() * arr.length) | 0];
+const hexToRgb = (hex) => { const c = new THREE.Color(hex); return [c.r, c.g, c.b]; };
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+function storageGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function storageSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
+
+/* ============================================================================
+ *  CHARACTER TEXTURE ATLAS
+ *  All glyphs are drawn once into a single 8x8-cell canvas. Each particle only
+ *  stores an index into this atlas; the fragment shader picks the right cell.
+ * ========================================================================== */
+const ATLAS_COLS = 8;
+const ATLAS_CHARS =
+  "ABCDEFGHJKLMNPRSTVWXYZ0123456789" +   // 0..31  letters & digits (body)
+  "*+#@%&$=~-:;!?<>" +                   // 32..47 symbols (body / garland)
+  "oO0@*+xX^.'`·•✦★"; // 48..63 ornaments / star / snow
+const CHAR_IDX = (ch) => ATLAS_CHARS.indexOf(ch);
+const BODY_CHARS = [...Array(48).keys()];
+const ORNAMENT_CHARS = ["o", "O", "0", "@", "*", "•"].map(CHAR_IDX);
+const STAR_CHARS = ["*", "+", "x", "X", "✦", "★"].map(CHAR_IDX);
+const GARLAND_CHARS = ["~", "-", "=", "*", "+"].map(CHAR_IDX);
+const SNOW_CHARS = [".", "'", "`", "·", "*", "+"].map(CHAR_IDX);
+
+function createAtlasTexture() {
+  const cell = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = cell * ATLAS_COLS;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = 'bold 46px "Courier New", Menlo, Consolas, monospace';
+  for (let i = 0; i < ATLAS_CHARS.length; i++) {
+    const x = (i % ATLAS_COLS) * cell + cell / 2;
+    const y = Math.floor(i / ATLAS_COLS) * cell + cell / 2 + 2;
+    ctx.fillText(ATLAS_CHARS[i], x, y);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+/** Soft round dot used for background stars and glow halos. */
+function createDotTexture() {
+  const s = 64;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d");
+  const g = ctx.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  g.addColorStop(0, "rgba(255,255,255,1)");
+  g.addColorStop(0.25, "rgba(255,255,255,0.55)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, s, s);
+  return new THREE.CanvasTexture(c);
+}
+
+/** Rounded white rectangle used as the light background behind the QR. */
+function createPanelTexture() {
+  const s = 256, r = 22;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.moveTo(r, 0); ctx.arcTo(s, 0, s, s, r); ctx.arcTo(s, s, 0, s, r);
+  ctx.arcTo(0, s, 0, 0, r); ctx.arcTo(0, 0, s, 0, r); ctx.closePath();
+  ctx.fill();
+  return new THREE.CanvasTexture(c);
+}
+
+/* ============================================================================
+ *  QR CODE (client side)
+ *  Returns a list of QR targets in "panel units": the light panel spans
+ *  [-0.5, 0.5] in x and y. Each dark module is split into k×k sub-particles
+ *  that render as solid squares, so the final code is crisp.
+ * ========================================================================== */
+function buildQR(url, budget) {
+  const qr = qrcode(0, "M");        // 0 = auto-size, M = 15% error correction
+  qr.addData(url);
+  qr.make();
+  const n = qr.getModuleCount();
+  const QUIET = 2;                  // light margin (in modules) inside the panel
+  const cells = n + QUIET * 2;
+  const isFinder = (r, c) =>
+    (r < 7 && c < 7) || (r < 7 && c >= n - 7) || (r >= n - 7 && c < 7);
+
+  const dark = [];
+  for (let r = 0; r < n; r++)
+    for (let c = 0; c < n; c++)
+      if (qr.isDark(r, c)) dark.push([r, c]);
+
+  // Choose the largest sub-division that fits the particle budget
+  // (leave ~600 particles for the decorative frame).
+  let k = Math.floor(Math.sqrt((budget - 600) / dark.length));
+  k = Math.max(1, Math.min(5, k));
+
+  const modules = [];
+  const cellSize = 1 / cells;
+  for (const [r, c] of dark) {
+    const finder = isFinder(r, c);
+    for (let sy = 0; sy < k; sy++) {
+      for (let sx = 0; sx < k; sx++) {
+        modules.push({
+          x: (c + QUIET + (sx + 0.5) / k) * cellSize - 0.5,
+          y: 0.5 - (r + QUIET + (sy + 0.5) / k) * cellSize,
+          size: (cellSize / k) * 1.12,        // slight overlap = no hairline gaps
+          finder,
+        });
+      }
+    }
+  }
+  return { modules, moduleCount: n, k, darkCount: dark.length };
+}
+
+/* ============================================================================
+ *  RENDERER / SCENE / CAMERA
+ * ========================================================================== */
+const canvas = document.getElementById("scene");
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+} catch (e) {
+  document.getElementById("fallback").style.display = "flex";
+  throw e;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+
+const scene = new THREE.Scene();
+
+/** Night-sky gradient drawn as the scene background (re-tinted per theme). */
+const bgCanvas = document.createElement("canvas");
+bgCanvas.width = bgCanvas.height = 256;
+const bgTexture = new THREE.CanvasTexture(bgCanvas);
+scene.background = bgTexture;
+function paintBackground(topColor) {
+  const ctx = bgCanvas.getContext("2d");
+  const g = ctx.createRadialGradient(128, 40, 0, 128, 60, 230);
+  g.addColorStop(0, topColor);
+  g.addColorStop(1, "#02030a");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+  bgTexture.needsUpdate = true;
+}
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 200);
+const CAMERA_TARGET_Y = -0.2;
+
+/* ============================================================================
+ *  PARTICLE DATA
+ *  Every particle has a tree position AND a QR position. The vertex shader
+ *  blends between them, so morphing costs nothing on the CPU.
+ * ========================================================================== */
+const ROLE = { BODY: 0, ORNAMENT: 1, STAR: 2, GARLAND: 3, SNOW: 4 };
+const QROLE = { MODULE: 0, FINDER: 1, FRAME: 2, HIDDEN: 3 };
+
+// Build QR first so we know how many particles it needs.
+const qrData = buildQR(QR_URL, PARTICLE_COUNT);
+const N = Math.max(PARTICLE_COUNT, qrData.modules.length + 300);
+
+const aTree = new Float32Array(N * 3);   // "position" attribute (tree shape)
+const aQR = new Float32Array(N * 3);     // QR target (panel units, z in world units)
+const aColor = new Float32Array(N * 3);  // tree colour
+const aQRColor = new Float32Array(N * 3);// QR colour
+const aChar = new Float32Array(N);       // glyph index in the atlas
+const aSize = new Float32Array(N);       // world-space glyph size in tree mode
+const aQRSize = new Float32Array(N);     // size in panel units in QR mode
+const aParams = new Float32Array(N * 4); // x: phase, y: twinkle amount, z: morph delay, w: solid square in QR
+const aExtra = new Float32Array(N * 2);  // x: visible in QR (0/1), y: billboard (star never rotates)
+
+const role = new Uint8Array(N);          // tree role (for re-colouring on theme change)
+const qrole = new Uint8Array(N);         // QR role
+const variant = new Float32Array(N);     // random 0..1 used to pick a colour from a palette
+const ornamentGroup = new Uint16Array(N);// which ornament colour a cluster uses
+
+/** Radius of the tree silhouette at a given normalised height t (0 = tip, 1 = base).
+ *  The saw-tooth term makes it look like stacked branch layers. */
+function treeRadiusAt(t) {
+  const tiers = 6;
+  const tier = (t * tiers) % 1;
+  return TREE_RADIUS * t * (0.78 + 0.22 * tier);
+}
+
+let p = 0; // particle write cursor
+function addParticle(x, y, z, r, ch, size, twinkle, billboard = 0) {
+  if (p >= N) return false;
+  aTree[p * 3] = x; aTree[p * 3 + 1] = y; aTree[p * 3 + 2] = z;
+  aChar[p] = ch;
+  aSize[p] = size;
+  aParams[p * 4] = Math.random() * Math.PI * 2;
+  aParams[p * 4 + 1] = twinkle;
+  aParams[p * 4 + 2] = Math.random();
+  aExtra[p * 2 + 1] = billboard;
+  role[p] = r;
+  variant[p] = Math.random();
+  p++;
+  return true;
+}
+
+(function buildTree() {
+  // --- Star on top: a filled 5-point star shape made of characters ---
+  const starOuter = 0.78, starInner = 0.33;
+  const star = [];
+  for (let i = 0; i < 10; i++) {
+    const a = Math.PI / 2 + (i * Math.PI) / 5;
+    const r = i % 2 === 0 ? starOuter : starInner;
+    star.push([Math.cos(a) * r, Math.sin(a) * r]);
+  }
+  const inStar = (x, y) => {
+    let inside = false;
+    for (let i = 0, j = star.length - 1; i < star.length; j = i++) {
+      const [xi, yi] = star[i], [xj, yj] = star[j];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+  let starCount = 0;
+  while (starCount < 320) {
+    const x = rand(-starOuter, starOuter), y = rand(-starOuter, starOuter);
+    if (!inStar(x, y)) continue;
+    addParticle(x, STAR_Y + y, rand(-0.05, 0.05), ROLE.STAR, pick(STAR_CHARS), rand(0.18, 0.26), 0.7, 1);
+    starCount++;
+  }
+
+  // --- Ornament clusters: bright balls scattered on the surface ---
+  const ORNAMENTS = 46;
+  for (let o = 0; o < ORNAMENTS; o++) {
+    const t = Math.sqrt(rand(0.04, 0.95));
+    const ang = rand(0, Math.PI * 2);
+    const rr = treeRadiusAt(t) * 1.02;
+    const cx = Math.cos(ang) * rr, cz = Math.sin(ang) * rr, cy = TREE_TOP_Y - t * TREE_HEIGHT;
+    const group = o % 5;
+    const ballR = rand(0.14, 0.24);
+    const count = 14 + ((Math.random() * 8) | 0);
+    for (let i = 0; i < count; i++) {
+      // random point inside a small sphere
+      const u = rand(-1, 1), th = rand(0, Math.PI * 2), rad = ballR * Math.cbrt(Math.random());
+      const s = Math.sqrt(1 - u * u);
+      if (addParticle(cx + rad * s * Math.cos(th), cy + rad * u, cz + rad * s * Math.sin(th),
+        ROLE.ORNAMENT, pick(ORNAMENT_CHARS), rand(0.26, 0.34), 1.0)) {
+        ornamentGroup[p - 1] = group;
+      }
+    }
+  }
+
+  // --- Garland: a golden spiral wrapped around the cone ---
+  const GARLAND = 650, turns = 5.5;
+  for (let i = 0; i < GARLAND; i++) {
+    const t = 0.06 + (i / GARLAND) * 0.92;
+    const ang = t * turns * Math.PI * 2;
+    const rr = treeRadiusAt(t) * 1.04 + 0.05;
+    addParticle(Math.cos(ang) * rr, TREE_TOP_Y - t * TREE_HEIGHT + rand(-0.05, 0.05), Math.sin(ang) * rr,
+      ROLE.GARLAND, pick(GARLAND_CHARS), rand(0.22, 0.28), 0.45);
+  }
+
+  // --- Snow on the ground: a disc of tiny white characters under the tree ---
+  const SNOW = 380;
+  for (let i = 0; i < SNOW; i++) {
+    const ang = rand(0, Math.PI * 2), rr = TREE_RADIUS * 1.15 * Math.sqrt(Math.random());
+    addParticle(Math.cos(ang) * rr, TREE_BASE_Y - 0.35 + rand(-0.06, 0.06), Math.sin(ang) * rr,
+      ROLE.SNOW, pick(SNOW_CHARS), rand(0.16, 0.24), 0.25);
+  }
+
+  // --- Body: the rest of the particles fill the cone in spiral layers ---
+  const ARMS = 9, BODY_TURNS = 7;
+  const remaining = N - p;
+  for (let i = 0; i < remaining; i++) {
+    const t = Math.sqrt(Math.random()) * 0.99 + 0.01;        // denser near the base (more area)
+    const arm = (Math.random() * ARMS) | 0;
+    const ang = t * BODY_TURNS * Math.PI * 2 + (arm / ARMS) * Math.PI * 2 + rand(-0.32, 0.32);
+    // mostly on the outer shell, some inside for depth
+    const depth = Math.random() < 0.82 ? rand(0.82, 1.0) : rand(0.3, 0.82);
+    const rr = treeRadiusAt(t) * depth;
+    const y = TREE_TOP_Y - t * TREE_HEIGHT + rand(-0.06, 0.06);
+    addParticle(Math.cos(ang) * rr, y, Math.sin(ang) * rr,
+      ROLE.BODY, pick(BODY_CHARS), rand(0.24, 0.34), 0.15);
+  }
+})();
+
+(function assignQRTargets() {
+  // Collect QR targets: module squares, a decorative frame, and hidden leftovers.
+  const targets = [];
+  for (const m of qrData.modules) {
+    targets.push({ x: m.x, y: m.y, z: 0, size: m.size, q: m.finder ? QROLE.FINDER : QROLE.MODULE });
+  }
+  // Decorative frame of glyphs just outside the light panel (doesn't affect scanning).
+  const frameCount = Math.min(700, N - targets.length);
+  for (let i = 0; i < frameCount; i++) {
+    const side = (Math.random() * 4) | 0;
+    const along = rand(-0.6, 0.6), off = rand(0.535, 0.6);
+    const x = side === 0 ? along : side === 1 ? along : side === 2 ? -off : off;
+    const y = side === 0 ? off : side === 1 ? -off : along;
+    targets.push({ x, y, z: rand(-0.05, 0.05), size: rand(0.018, 0.028), q: QROLE.FRAME });
+  }
+  // Everything else flies behind the panel and shrinks away.
+  while (targets.length < N) {
+    targets.push({ x: rand(-0.7, 0.7), y: rand(-0.7, 0.7), z: rand(-6, -2), size: 0.02, q: QROLE.HIDDEN });
+  }
+  shuffle(targets);
+
+  for (let i = 0; i < N; i++) {
+    const t = targets[i];
+    aQR[i * 3] = t.x; aQR[i * 3 + 1] = t.y; aQR[i * 3 + 2] = t.z;
+    aQRSize[i] = t.size;
+    qrole[i] = t.q;
+    const solid = t.q === QROLE.MODULE || t.q === QROLE.FINDER;
+    aParams[i * 4 + 3] = solid ? 1 : 0;
+    aExtra[i * 2] = t.q === QROLE.HIDDEN ? 0 : 1;
+  }
+})();
+
+/* ============================================================================
+ *  SHADERS
+ *  One vertex shader handles: Y rotation of the tree, per-particle staggered
+ *  eased morph to the QR, a swirl during flight, twinkle, and depth shading.
+ * ========================================================================== */
+const VERTEX_COMMON = /* glsl */ `
+  uniform float uMorph;     // 0 = tree, 1 = QR (linear; eased per particle below)
+  uniform float uTime;
+  uniform float uRot;       // tree Y rotation
+  uniform float uProj;      // pixels per world unit at distance 1
+  uniform float uQRScale;   // world size of the QR panel
+  uniform float uQRY;       // vertical centre of the QR
+
+  attribute vec3 aQR;
+  attribute vec3 aColor;
+  attribute vec3 aQRColor;
+  attribute float aChar;
+  attribute float aSize;
+  attribute float aQRSize;
+  attribute vec4 aParams;
+  attribute vec2 aExtra;
+
+  varying vec3 vColor;
+  varying float vChar;
+  varying float vSolid;
+  varying float vQ;
+
+  float easeInOutCubic(float t) {
+    return t < 0.5 ? 4.0 * t * t * t : 1.0 - pow(-2.0 * t + 2.0, 3.0) * 0.5;
+  }
+
+  // Computes position/size/colour. Returns the per-particle morph amount.
+  float computeParticle(out vec4 mvPos, out float worldSize, out float twinkle) {
+    // staggered start so the transition ripples instead of moving in lockstep
+    float q = clamp((uMorph - aParams.z * 0.3) / 0.7, 0.0, 1.0);
+    q = easeInOutCubic(q);
+
+    float ang = uRot * (1.0 - aExtra.y);
+    float c = cos(ang), s = sin(ang);
+    vec3 tp = vec3(c * position.x + s * position.z, position.y, -s * position.x + c * position.z);
+    vec3 qp = vec3(aQR.xy * uQRScale + vec2(0.0, uQRY), aQR.z);
+    vec3 pos = mix(tp, qp, q);
+
+    // swirl outwards mid-flight
+    float mid = sin(q * 3.14159265);
+    pos.x += cos(aParams.x) * mid * 1.1;
+    pos.z += (sin(aParams.x) * 0.6 + 0.9) * mid * 1.3;
+    pos.y += sin(aParams.x * 3.0) * mid * 0.4;
+
+    mvPos = modelViewMatrix * vec4(pos, 1.0);
+
+    float tw = 0.5 + 0.5 * sin(uTime * (1.3 + fract(aParams.x * 3.7) * 2.2) + aParams.x * 10.0);
+    twinkle = tw;
+
+    float treeSize = aSize * (1.0 + aParams.y * 0.22 * (tw - 0.5));
+    float qrSize = aQRSize * uQRScale;
+    // hidden leftovers (aExtra.x = 0) shrink to nothing as they fly away
+    worldSize = mix(treeSize, qrSize, q) * mix(1.0, aExtra.x, q);
+
+    // back-of-tree particles are dimmer -> stronger 3D feel
+    float shade = aExtra.y > 0.5 ? 1.0 : mix(0.4, 1.0, smoothstep(-TREE_R, TREE_R * 0.9, tp.z));
+    float bright = 1.0 + aParams.y * (tw - 0.5) * 0.9;
+    vec3 treeCol = aColor * shade * bright;
+    // QR particles: solid modules stay flat & crisp; frame glyphs keep a gentle twinkle
+    vec3 qrCol = aQRColor * (aParams.w > 0.5 ? 1.0 : (0.85 + 0.3 * tw));
+    vColor = mix(treeCol, qrCol, q);
+    vChar = aChar;
+    vSolid = aParams.w;
+    vQ = q;
+    return q;
+  }
+`;
+
+const particleMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uMorph: { value: 0 },
+    uTime: { value: 0 },
+    uRot: { value: 0 },
+    uProj: { value: 800 },
+    uQRScale: { value: 6 },
+    uQRY: { value: CAMERA_TARGET_Y },
+    uAtlas: { value: createAtlasTexture() },
+  },
+  defines: { TREE_R: TREE_RADIUS.toFixed(2) },
+  vertexShader: VERTEX_COMMON + /* glsl */ `
+    void main() {
+      vec4 mv; float ws; float tw;
+      computeParticle(mv, ws, tw);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = max(ws * uProj / -mv.z, 0.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D uAtlas;
+    varying vec3 vColor;
+    varying float vChar;
+    varying float vSolid;
+    varying float vQ;
+    void main() {
+      vec2 pc = gl_PointCoord;
+      float col = mod(vChar, 8.0);
+      float row = floor(vChar / 8.0);
+      vec2 uv = vec2((col + pc.x) / 8.0, 1.0 - (row + pc.y) / 8.0);
+      float glyph = texture2D(uAtlas, uv).a;
+      // QR module particles turn from a glyph into a solid square as they land
+      float a = mix(glyph, 1.0, vSolid * smoothstep(0.55, 1.0, vQ));
+      if (a < 0.28) discard;
+      gl_FragColor = vec4(vColor, smoothstep(0.28, 0.65, a));
+    }
+  `,
+  transparent: true,
+  depthTest: true,
+  depthWrite: true,   // glyphs are alpha-tested, so depth writes keep them order-independent
+});
+
+/** Additive glow halos for ornaments and the star (same geometry, second draw). */
+const glowMaterial = new THREE.ShaderMaterial({
+  uniforms: particleMaterial.uniforms,  // shared uniforms
+  defines: { TREE_R: TREE_RADIUS.toFixed(2) },
+  vertexShader: VERTEX_COMMON + /* glsl */ `
+    varying float vGlow;
+    void main() {
+      vec4 mv; float ws; float tw;
+      float q = computeParticle(mv, ws, tw);
+      gl_Position = projectionMatrix * mv;
+      float isGlow = step(0.6, aParams.y);            // only ornaments & star
+      vGlow = isGlow * (1.0 - q) * (0.35 + 0.65 * tw);
+      gl_PointSize = isGlow * (1.0 - q) * aSize * 2.4 * uProj / -mv.z;
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    varying vec3 vColor;
+    varying float vGlow;
+    void main() {
+      float d = length(gl_PointCoord - 0.5) * 2.0;
+      float a = exp(-d * d * 5.0) * vGlow * 0.2;
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vColor * a, 1.0);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+});
+
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute("position", new THREE.BufferAttribute(aTree, 3));
+geometry.setAttribute("aQR", new THREE.BufferAttribute(aQR, 3));
+geometry.setAttribute("aColor", new THREE.BufferAttribute(aColor, 3));
+geometry.setAttribute("aQRColor", new THREE.BufferAttribute(aQRColor, 3));
+geometry.setAttribute("aChar", new THREE.BufferAttribute(aChar, 1));
+geometry.setAttribute("aSize", new THREE.BufferAttribute(aSize, 1));
+geometry.setAttribute("aQRSize", new THREE.BufferAttribute(aQRSize, 1));
+geometry.setAttribute("aParams", new THREE.BufferAttribute(aParams, 4));
+geometry.setAttribute("aExtra", new THREE.BufferAttribute(aExtra, 2));
+
+const particles = new THREE.Points(geometry, particleMaterial);
+particles.frustumCulled = false;  // positions move in the shader
+particles.renderOrder = 2;
+scene.add(particles);
+
+const glow = new THREE.Points(geometry, glowMaterial);
+glow.frustumCulled = false;
+glow.renderOrder = 3;
+scene.add(glow);
+
+/* ---------- Light panel behind the QR (fades in at the end of the morph) ---------- */
+const panelMaterial = new THREE.MeshBasicMaterial({
+  map: createPanelTexture(), transparent: true, opacity: 0, depthWrite: false, color: 0xffffff,
+});
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), panelMaterial);
+panel.position.set(0, CAMERA_TARGET_Y, -0.03);
+panel.renderOrder = 1;
+panel.visible = false;
+scene.add(panel);
+
+/* ---------- Star halo sprite ---------- */
+const dotTexture = createDotTexture();
+const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: dotTexture, color: 0xffe066, transparent: true, depthWrite: false, depthTest: false,
+  blending: THREE.AdditiveBlending, opacity: 0.6,
+}));
+halo.position.set(0, STAR_Y, 0);
+halo.scale.set(3.6, 3.6, 1);
+halo.renderOrder = 4;
+scene.add(halo);
+
+/* ============================================================================
+ *  BACKGROUND STARS (separate tiny Points layer, additive, twinkling)
+ * ========================================================================== */
+const bgStars = (() => {
+  const pos = new Float32Array(BG_STAR_COUNT * 3);
+  const ph = new Float32Array(BG_STAR_COUNT);
+  const sz = new Float32Array(BG_STAR_COUNT);
+  for (let i = 0; i < BG_STAR_COUNT; i++) {
+    // spread on a wide, far-away wall behind the tree
+    pos[i * 3] = rand(-70, 70);
+    pos[i * 3 + 1] = rand(-45, 55);
+    pos[i * 3 + 2] = rand(-60, -25);
+    ph[i] = Math.random() * Math.PI * 2;
+    sz[i] = rand(0.15, 0.5) * (Math.random() < 0.08 ? 2.2 : 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("aPhase", new THREE.BufferAttribute(ph, 1));
+  g.setAttribute("aSize", new THREE.BufferAttribute(sz, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uTime: particleMaterial.uniforms.uTime, uProj: particleMaterial.uniforms.uProj, uDot: { value: dotTexture } },
+    vertexShader: /* glsl */ `
+      uniform float uTime; uniform float uProj;
+      attribute float aPhase; attribute float aSize;
+      varying float vA;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        vA = 0.35 + 0.65 * (0.5 + 0.5 * sin(uTime * (0.6 + fract(aPhase) * 1.8) + aPhase * 7.0));
+        gl_PointSize = max(aSize * uProj / -mv.z, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uDot; varying float vA;
+      void main() {
+        float a = texture2D(uDot, gl_PointCoord).a * vA;
+        gl_FragColor = vec4(vec3(0.85, 0.9, 1.0) * a, 1.0);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  const pts = new THREE.Points(g, m);
+  pts.frustumCulled = false;
+  pts.renderOrder = 0;
+  scene.add(pts);
+  return pts;
+})();
+
+/* ============================================================================
+ *  THEMES – rewrite the colour attributes (cheap: done only on button press)
+ * ========================================================================== */
+let themeIndex = Math.max(0, THEMES.findIndex((t) => t.name === storageGet("xmasTheme")));
+
+function applyTheme(idx) {
+  const th = THEMES[idx];
+  const body = th.body.map(hexToRgb), stars = th.star.map(hexToRgb), orn = th.ornaments.map(hexToRgb);
+  const garland = hexToRgb(th.garland), snow = hexToRgb(th.snow);
+  const qDark = hexToRgb(th.qrDark), qFinder = hexToRgb(th.qrFinder), qFrame = hexToRgb(th.frame);
+
+  for (let i = 0; i < N; i++) {
+    let c, k = 1;
+    switch (role[i]) {
+      case ROLE.STAR: c = stars[(variant[i] * stars.length) | 0]; k = 1.25; break;
+      case ROLE.ORNAMENT: c = orn[ornamentGroup[i] % orn.length]; k = 1.3; break;
+      case ROLE.GARLAND: c = garland; k = 1.1; break;
+      case ROLE.SNOW: c = snow; k = 0.75 + variant[i] * 0.3; break;
+      default: c = body[(variant[i] * body.length) | 0]; k = 0.7 + ((variant[i] * 97) % 1) * 0.45;
+    }
+    aColor[i * 3] = Math.min(1, c[0] * k);
+    aColor[i * 3 + 1] = Math.min(1, c[1] * k);
+    aColor[i * 3 + 2] = Math.min(1, c[2] * k);
+
+    const qc = qrole[i] === QROLE.FINDER ? qFinder : qrole[i] === QROLE.FRAME ? qFrame : qDark;
+    aQRColor[i * 3] = qc[0]; aQRColor[i * 3 + 1] = qc[1]; aQRColor[i * 3 + 2] = qc[2];
+  }
+  geometry.attributes.aColor.needsUpdate = true;
+  geometry.attributes.aQRColor.needsUpdate = true;
+
+  panelMaterial.color.set(th.qrLight);
+  halo.material.color.set(th.star[0]);
+  document.documentElement.style.setProperty("--bg-top", th.bgTop);
+  paintBackground(th.bgTop);
+  document.documentElement.style.setProperty("--accent", th.garland);
+  document.getElementById("themeBtn").textContent = "Theme: " + th.name;
+  storageSet("xmasTheme", th.name);
+}
+applyTheme(themeIndex);
+
+document.getElementById("themeBtn").addEventListener("click", () => {
+  themeIndex = (themeIndex + 1) % THEMES.length;
+  applyTheme(themeIndex);
+});
+
+/* ============================================================================
+ *  LAYOUT – fit the tree (and the QR) to any screen, portrait or landscape
+ * ========================================================================== */
+const qrLinkEl = document.getElementById("qrLink");
+const qrAnchor = document.getElementById("qrAnchor");
+qrAnchor.href = QR_URL;
+qrAnchor.textContent = QR_URL;
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const treeH = 14.2;  // star tip to snow, plus margin for the UI text and buttons
+  const treeW = 9.2;
+  const dist = Math.max(treeH / 2 / tanHalf, treeW / 2 / (tanHalf * camera.aspect));
+  camera.position.set(0, CAMERA_TARGET_Y, dist);   // level camera -> QR stays perfectly square
+  camera.lookAt(0, CAMERA_TARGET_Y, 0);
+  camera.updateProjectionMatrix();
+
+  // pixels per world unit at distance 1
+  particleMaterial.uniforms.uProj.value = renderer.domElement.height / (2 * tanHalf);
+
+  // QR: as big as possible while leaving room for the frame and the UI
+  const visH = 2 * dist * tanHalf, visW = visH * camera.aspect;
+  const qrSize = Math.min(visW / 1.32, visH * 0.55);
+  particleMaterial.uniforms.uQRScale.value = qrSize;
+  panel.scale.set(qrSize, qrSize, 1);
+
+  // place the URL caption just below the QR frame
+  const bottomWorld = CAMERA_TARGET_Y - qrSize * 0.62;
+  const v = new THREE.Vector3(0, bottomWorld, 0).project(camera);
+  qrLinkEl.style.top = ((1 - v.y) / 2 * h + 8) + "px";
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ============================================================================
+ *  INTERACTION – drag/swipe to rotate (with inertia), tap to toggle QR
+ * ========================================================================== */
+let rotation = 0;
+let angularVel = 0;          // extra velocity from user flicks (rad/s)
+let dragging = false;
+let pointerId = null;
+let downX = 0, downY = 0, lastX = 0, lastT = 0, moved = 0;
+let showQR = false;
+let morph = 0;               // linear 0..1, eased per particle in the shader
+
+const hintText = document.getElementById("hintText");
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (pointerId !== null) return;
+  pointerId = e.pointerId;
+  canvas.setPointerCapture(e.pointerId);
+  dragging = true;
+  downX = lastX = e.clientX; downY = e.clientY;
+  lastT = performance.now();
+  moved = 0;
+  angularVel = 0;
+  canvas.classList.add("dragging");
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragging || e.pointerId !== pointerId) return;
+  const now = performance.now();
+  const dx = e.clientX - lastX;
+  const dt = Math.max(1, now - lastT) / 1000;
+  const k = 6.5 / Math.max(window.innerWidth, 400);  // radians per pixel
+  rotation += dx * k;
+  // smoothed velocity for inertia on release
+  angularVel = angularVel * 0.6 + (dx * k / dt) * 0.4;
+  moved = Math.max(moved, Math.hypot(e.clientX - downX, e.clientY - downY));
+  lastX = e.clientX; lastT = now;
+});
+
+function endPointer(e) {
+  if (e.pointerId !== pointerId) return;
+  dragging = false;
+  pointerId = null;
+  canvas.classList.remove("dragging");
+  if (performance.now() - lastT > 80) angularVel = 0;   // held still before release
+  angularVel = THREE.MathUtils.clamp(angularVel, -8, 8);
+  if (e.type === "pointerup" && moved < 8) handleTap(e.clientX, e.clientY);
+}
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+
+/** Is a screen point roughly on the tree silhouette? */
+function hitsTree(clientX, clientY) {
+  const ndc = new THREE.Vector2((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(ndc, camera);
+  const hit = new THREE.Vector3();
+  if (!ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), hit)) return false;
+  if (hit.y > STAR_Y + 1.0 || hit.y < TREE_BASE_Y - 0.8) return false;
+  if (hit.y > TREE_TOP_Y) return Math.abs(hit.x) < 1.1;            // star
+  const t = (TREE_TOP_Y - hit.y) / TREE_HEIGHT;
+  return Math.abs(hit.x) < TREE_RADIUS * Math.min(1, t) + 0.7;
+}
+
+function handleTap(x, y) {
+  if (!showQR && !hitsTree(x, y)) return;   // in QR mode any tap goes back
+  toggleQR();
+}
+
+function toggleQR() {
+  showQR = !showQR;
+  hintText.textContent = showQR ? "Scan me! Tap again for the tree" : "Tap the tree to see QR code";
+  qrLinkEl.classList.toggle("show", showQR);
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && document.activeElement === document.body) {
+    e.preventDefault();
+    toggleQR();   // keyboard users: Enter / Space toggles the QR
+  }
+});
+
+/* ============================================================================
+ *  OPTIONAL MUSIC – only shown if music.mp3 exists next to index.html
+ * ========================================================================== */
+const audio = document.getElementById("bgm");
+const musicBtn = document.getElementById("musicBtn");
+audio.volume = 0.5;
+audio.addEventListener("loadedmetadata", () => { musicBtn.hidden = false; });
+audio.addEventListener("error", () => { musicBtn.hidden = true; });
+musicBtn.addEventListener("click", async () => {
+  try {
+    if (audio.paused) {
+      await audio.play();
+      musicBtn.textContent = "♪ Music: on";
+      musicBtn.setAttribute("aria-label", "Mute background music");
+    } else {
+      audio.pause();
+      musicBtn.textContent = "♪ Music: off";
+      musicBtn.setAttribute("aria-label", "Play background music");
+    }
+  } catch (err) {
+    musicBtn.hidden = true;
+  }
+});
+
+/* ============================================================================
+ *  ANIMATION LOOP
+ * ========================================================================== */
+const clock = new THREE.Clock();
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const time = clock.elapsedTime;
+
+  // rotation with inertia: flick velocity decays back to the gentle auto-spin
+  if (!dragging) {
+    rotation += (AUTO_ROTATE_SPEED + angularVel) * dt;
+    angularVel *= Math.exp(-2.2 * dt);
+  }
+
+  // linear morph progress; the shader applies easing + per-particle stagger
+  const target = showQR ? 1 : 0;
+  const step = dt / MORPH_DURATION;
+  morph = target > morph ? Math.min(target, morph + step) : Math.max(target, morph - step);
+
+  const u = particleMaterial.uniforms;
+  u.uTime.value = time;
+  u.uRot.value = rotation;
+  u.uMorph.value = morph;
+
+  // panel fades in during the last part of the morph so the QR has its light background
+  const panelA = THREE.MathUtils.smoothstep(morph, 0.55, 1.0);
+  panelMaterial.opacity = panelA;
+  panel.visible = panelA > 0.001;
+
+  halo.material.opacity = (1 - morph) * (0.45 + 0.15 * Math.sin(time * 2.2));
+  const hs = 3.4 + 0.3 * Math.sin(time * 1.7);
+  halo.scale.set(hs, hs, 1);
+
+  bgStars.rotation.z = time * 0.003;
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
